@@ -4,7 +4,6 @@ import csv
 import os.path
 import pickle
 import datetime
-from tqdm import tqdm
 from metaphlan.utils.merge_metaphlan_tables import merge
 from .utilities import run_cmd, ReadsData
 import json
@@ -16,6 +15,8 @@ from .generate_pathways import run_humann_pipeline
 from pathlib import Path
 
 from .generate_dehost import run_dehost_pipeline  
+from .parallel_download import download_runs, DEFAULT_CONNECTIONS
+from .parallel_samples import FASTERQ_DUMP, METAPHLAN, input_gb, plan, run_samples, threads_or_free
 from typing import Union
 
 CONDA_PREFIX = os.environ.get("CONDA_PREFIX", None)
@@ -43,13 +44,15 @@ def create_dir(dir_name, specific_location):
 
     return dir_path
 
-def download_data_from_sra(dir_path: str, acc_list: str = ""):
-    sra_dir = os.path.join(dir_path, 'sra')
-    run_cmd(['prefetch',
-             "--option-file", acc_list,
-             "--output-directory", sra_dir,
-             "--max-size", "100G"])
-    
+def read_accessions(acc_list: str) -> list:
+    with open(acc_list) as f:
+        accessions = list(dict.fromkeys(line.strip() for line in f if line.strip()))
+    if not accessions:
+        print(f"Warning: no runs to download in {acc_list}. The NCBI search may have failed; try again.")
+    return accessions
+
+def move_from_ncbi_folder(dir_path: str):
+    """Some prefetch settings ignore the output folder, so collect the files from the default one."""
     repo_root = Path(os.environ.get("NCBI_VDB_REPOSITORY_ROOT", Path.home() / "ncbi"))
     src_dir   = repo_root / "public" / "sra"
     dst_dir   = Path(dir_path) / "sra"
@@ -59,7 +62,43 @@ def download_data_from_sra(dir_path: str, acc_list: str = ""):
             shutil.move(str(sra_file), str(dst_dir / sra_file.name))
             print(f"moved {sra_file} -> {dst_dir/sra_file.name}")
 
-def sra_to_fastq(dir_path: str, as_single):
+def download_data_from_sra(dir_path: str, acc_list: str = "", connections=DEFAULT_CONNECTIONS):
+    sra_dir = os.path.join(dir_path, 'sra')
+    accessions = read_accessions(acc_list)
+    if not accessions:
+        return
+
+    remaining = download_runs(accessions, dir_path, connections)
+    print(f"{len(accessions) - len(remaining)} of {len(accessions)} runs downloaded in parallel.")
+    if not remaining:
+        return
+
+    print(f"Downloading the other {len(remaining)} with prefetch: {' '.join(remaining[:10])}")
+    prefetch_list = os.path.join(dir_path, 'prefetch_list.txt')
+    with open(prefetch_list, 'w') as f:
+        f.write('\n'.join(remaining) + '\n')
+    run_cmd(['prefetch',
+             "--option-file", prefetch_list,
+             "--output-directory", sra_dir,
+             "--max-size", "100G"])
+    move_from_ncbi_folder(dir_path)
+
+def sra_file(item_path: str):
+    """The file to convert for an item of the sra folder, or None for an empty folder."""
+    if not os.path.isdir(item_path):
+        return item_path
+    nested_files = os.listdir(item_path)
+    return os.path.join(item_path, nested_files[0]) if nested_files else None
+
+def fasterq_dump_command(target_sra: str, fastq_path: str) -> str:
+    return f"fasterq-dump --split-files {target_sra} -O {fastq_path}"
+
+def is_paired(fastqs: list) -> bool:
+    """Whether the project is paired-end, by the first three file names."""
+    prefix_counts = Counter(f.split("_")[0] for f in sorted(fastqs)[:3])
+    return any(count == 2 for count in prefix_counts.values())
+
+def sra_to_fastq(dir_path: str, as_single, threads=None, parallel_samples=None):
     print(f"converting files from .sra to .fastq.")
     sra_root = os.path.join(dir_path, "sra")
     fastq_path = os.path.join(dir_path, "fastq")
@@ -71,26 +110,19 @@ def sra_to_fastq(dir_path: str, as_single):
              print("Warning: SRA directory missing and no FastQ files found.")
         return ReadsData(dir_path, fwd=True, rev=False)
 
-    for item in tqdm(os.listdir(sra_root), desc="converted files"):
-        full_path = os.path.join(sra_root, item)
-        if os.path.isdir(full_path):
-             nested_files = os.listdir(full_path)
-             if not nested_files: continue
-             target_sra = os.path.join(full_path, nested_files[0])
-        else:
-             target_sra = full_path
-             
-        run_cmd(["fasterq-dump", "--split-files", target_sra, "-O", fastq_path])
+    commands, sizes = {}, {}
+    for item in sorted(os.listdir(sra_root)):
+        target_sra = sra_file(os.path.join(sra_root, item))
+        if target_sra is None: continue
+        commands[item] = fasterq_dump_command(target_sra, fastq_path)
+        sizes[item] = input_gb([target_sra])
 
-    fastqs = sorted([f for f in os.listdir(fastq_path) if f.endswith(".fastq") or f.endswith(".fq")])[:3]
-    if not fastqs:
-        return ReadsData(dir_path, fwd=True, rev=False)
+    parallel_samples, _ = plan(FASTERQ_DUMP, len(commands), threads, parallel_samples)
+    os.makedirs(fastq_path, exist_ok=True)
+    run_samples(FASTERQ_DUMP, commands, dir_path, os.path.join(dir_path, "fasterq-dump.log"),
+                parallel_samples, sizes)
 
-    prefixes = [f.split("_")[0] for f in fastqs]
-    prefix_counts = Counter(prefixes)
-    all_have_two = any(count == 2 for count in prefix_counts.values())
-
-    if all_have_two:
+    if is_paired([f for f in os.listdir(fastq_path) if f.endswith(".fastq") or f.endswith(".fq")]):
         if as_single:
             run_cmd([f"rm {os.path.join(fastq_path, '*_2.fastq')}"])
             print("Single reads requested - reverse reads deleted.")
@@ -156,60 +188,80 @@ def run_fastqc_multiqc(reads_data: ReadsData, dataset_id: str, threads: int = 8)
         print(f"QC report: {report_path}")
     return report_path
 
-def metaphlan_extraction(reads_data, dataset_id, threads=8):
-    paired = reads_data.rev and reads_data.fwd
-    fastq_path = os.path.join(reads_data.dir_path, "fastq")
-    export_path = os.path.join(reads_data.dir_path, "export")
+# FIXED: Enforce the 'Jun23' database which is compatible with HUMAnN 3.x/4.x
+METAPHLAN_INDEX = "mpa_vJun23_CHOCOPhlAnSGB_202307"
+
+def metaphlan_db_param() -> str:
+    # Get database directory from environment variable if set, otherwise let MetaPhlan use its default
+    db_dir = os.environ.get("METAPHLAN_DB", None)
+    return f" --bowtie2db {db_dir}" if db_dir else ""
+
+def metaphlan_install_command(threads: int) -> str:
+    """Downloads the database if it is missing. Samples that start together must not all do that."""
+    return f"metaphlan --install --nproc {threads} --index {METAPHLAN_INDEX}{metaphlan_db_param()}"
+
+def metaphlan_samples(fastq_files: list, paired: bool) -> list:
+    """The name and the files of every sample."""
+    if not paired:
+        return [(os.path.basename(f), [f]) for f in sorted(fastq_files)]
+    samples = []
+    for f1 in sorted(f for f in fastq_files if "_1.fastq" in os.path.basename(f)):
+        fname = os.path.basename(f1).replace("_1.fastq", "")
+        f2 = os.path.join(os.path.dirname(f1), f"{fname}_2.fastq")
+        if os.path.exists(f2):
+            samples.append((fname, [f1, f2]))
+    return samples
+
+def metaphlan_command(dir_path: str, name: str, reads: list, threads: int) -> str:
+    map_out = os.path.join(dir_path, "fastq", f"{name}.bowtie2.bz2")
+    profile_out = os.path.join(dir_path, "qza", f"{name}_profile.txt")
+    return (
+        f"metaphlan {','.join(reads)} --input_type fastq "
+        f"--nproc {threads} --bowtie2out {map_out} -o {profile_out} "
+        f"--index {METAPHLAN_INDEX}{metaphlan_db_param()}"
+    )
+
+def merge_profiles(dir_path: str, dataset_id: str):
+    export_path = os.path.join(dir_path, "export")
     final_output_path = os.path.join(export_path, f'{dataset_id}_final.txt')
-    
     os.makedirs(export_path, exist_ok=True)
     open(final_output_path, 'a').close()
 
-    fastq_files = sorted([a for a in os.listdir(fastq_path) if a.endswith(".fastq")])
-    qza_dir = os.path.join(reads_data.dir_path, 'qza')
-
-    # FIXED: Enforce the 'Jun23' database which is compatible with HUMAnN 3.x/4.x
-    target_index = "mpa_vJun23_CHOCOPhlAnSGB_202307"
-
-    # Get database directory from environment variable if set, otherwise let MetaPhlan use its default
-    db_dir = os.environ.get("METAPHLAN_DB", None)
-    db_param = f" --bowtie2db {db_dir}" if db_dir else ""
-
-    if paired:
-        r1_files = [f for f in fastq_files if "_1.fastq" in f]
-        for f1 in tqdm(r1_files):
-            fname = f1.replace("_1.fastq", "")
-            f2 = f"{fname}_2.fastq"
-            p1 = os.path.join(fastq_path, f1)
-            p2 = os.path.join(fastq_path, f2)
-            if not os.path.exists(p2): continue
-
-            map_out = os.path.join(fastq_path, f"{fname}.bowtie2.bz2")
-            profile_out = os.path.join(qza_dir, f'{fname}_profile.txt')
-
-            cmd = (
-                f"metaphlan {p1},{p2} --input_type fastq "
-                f"--nproc {threads} --bowtie2out {map_out} -o {profile_out} "
-                f"--index {target_index}{db_param}"
-            )
-            run_cmd([cmd], suppress_warnings=["Failed to launch x86-64-v3"])
-    else:
-        for f in tqdm(fastq_files):
-            p = os.path.join(fastq_path, f)
-            profile_out = os.path.join(qza_dir, f'{f}_profile.txt')
-            map_out = os.path.join(fastq_path, f"{f}.bowtie2.bz2")
-            
-            cmd = (
-                f"metaphlan {p} --input_type fastq "
-                f"--nproc {threads} --bowtie2out {map_out} -o {profile_out} "
-                f"--index {target_index}{db_param}"
-            )
-            run_cmd([cmd], suppress_warnings=["Failed to launch x86-64-v3"])
-
-    profile_files = [os.path.join(qza_dir, f) for f in os.listdir(qza_dir) if f.endswith("_profile.txt")]
+    # Sorted, so the table is the same whichever sample finished first
+    qza_dir = os.path.join(dir_path, 'qza')
+    profile_files = [os.path.join(qza_dir, f) for f in sorted(os.listdir(qza_dir)) if f.endswith("_profile.txt")]
     if profile_files:
         with open(final_output_path, 'w') as out:
             merge(profile_files, out, False)
+
+def metaphlan_extraction(reads_data, dataset_id, threads=None, parallel_samples=None):
+    """
+    Runs MetaPhlAn on each sample and merges the profiles into one table.
+    `threads` is the total, shared by the `parallel_samples` that run together; None means the
+    best for this computer.
+    Returns the samples that failed.
+    """
+    paired = reads_data.rev and reads_data.fwd
+    dir_path = reads_data.dir_path
+    fastq_path = os.path.join(dir_path, "fastq")
+    qza_dir = os.path.join(dir_path, 'qza')
+    samples = metaphlan_samples([os.path.join(fastq_path, f) for f in os.listdir(fastq_path)
+                                 if f.endswith(".fastq")], paired)
+
+    parallel_samples, sample_threads = plan(METAPHLAN, len(samples), threads, parallel_samples)
+    if parallel_samples > 1 and os.system(metaphlan_install_command(parallel_samples * sample_threads)) != 0:
+        print("Warning: could not check the MetaPhlAn database. Running one sample at a time.")
+        parallel_samples, sample_threads = plan(METAPHLAN, len(samples), threads, 1)
+
+    commands = {name: metaphlan_command(dir_path, name, reads, sample_threads) for name, reads in samples}
+    log_file = os.path.join(qza_dir, f"{dataset_id}_metaphlan.log")
+    failed = run_samples(METAPHLAN, commands, qza_dir, log_file, parallel_samples,
+                         {name: input_gb(reads) for name, reads in samples})
+    if failed:
+        print(f"[MetaPhlAn] Warning: {len(failed)} of {len(samples)} samples failed: {' '.join(failed)}")
+
+    merge_profiles(dir_path, dataset_id)
+    return failed
 
 def metaphlan_txt_csv(reads_data, dataset_id):
     export_path = os.path.join(reads_data.dir_path, "export")
@@ -235,8 +287,23 @@ def metaphlan_txt_csv(reads_data, dataset_id):
         writer.writerow(headers)
         writer.writerows(transposed)
 
-def run_cleaning_pipeline(dir_path, threads=8, backup=False):
-    run_dehost_pipeline(dir_path, threads=threads)
+def name_after_cleaning(name: str):
+    """The name of a clean file in the fastq folder, or None if it doesn't go there."""
+    if "paired_1" in name:
+        return name.split("_kneaddata")[0] + "_1.fastq"
+    if "paired_2" in name:
+        return name.split("_kneaddata")[0] + "_2.fastq"
+    if "_1.fastq" in name and "paired" not in name:
+        return name
+    return None
+
+# Where a download keeps the clean files until all its samples are done
+CLEAN_UNTIL_DONE = "fastq_clean_until_done"
+
+def run_cleaning_pipeline(dir_path, threads=None, backup=False, parallel_samples=None):
+    # Left by a download that was interrupted. All the samples are cleaned again here.
+    shutil.rmtree(Path(dir_path) / CLEAN_UNTIL_DONE, ignore_errors=True)
+    run_dehost_pipeline(dir_path, threads=threads, parallel_samples=parallel_samples)
     
     base = Path(dir_path)
     fastq_dir = base / "fastq"
@@ -261,17 +328,10 @@ def run_cleaning_pipeline(dir_path, threads=8, backup=False):
     for f in fastq_clean.iterdir():
         if f.suffix not in ['.fastq', '.fq']: continue
         
-        if "paired_1" in f.name:
-            clean_name = f.name.split("_kneaddata")[0] + "_1.fastq"
+        clean_name = name_after_cleaning(f.name)
+        if clean_name:
             shutil.copy2(str(f), str(fastq_dir / clean_name))
             swapped_count += 1
-        elif "paired_2" in f.name:
-            clean_name = f.name.split("_kneaddata")[0] + "_2.fastq"
-            shutil.copy2(str(f), str(fastq_dir / clean_name))
-            swapped_count += 1
-        elif "_1.fastq" in f.name and "paired" not in f.name: 
-             shutil.copy2(str(f), str(fastq_dir / f.name))
-             swapped_count +=1
             
     print(f"Swapped {swapped_count} cleaned paired files into active fastq folder.")
 
@@ -283,7 +343,8 @@ def run_cleaning_pipeline(dir_path, threads=8, backup=False):
 # --- Main Logic ---
 
 def visualization(acc_list, dataset_id, data_type, verbose_print, specific_location, as_single, 
-                  threads: int = 8, pathways: str = "no", clean: bool = False):
+                  threads: int = None, pathways: str = "no", clean: bool = False,
+                  download_connections=DEFAULT_CONNECTIONS, parallel_samples: int = None):
     
     verbose_print("\n" + datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S'))
     dir_name = f"{dataset_id}-{datetime.datetime.now().strftime('%d-%m-%Y_%H-%M-%S')}"
@@ -295,18 +356,26 @@ def visualization(acc_list, dataset_id, data_type, verbose_print, specific_locat
     dir_path = create_dir(dir_name, specific_location)
     json_file_path = f"{dir_path}/metadata.json"
 
-    verbose_print("Start prefetch (1/6)")
-    download_data_from_sra(dir_path, acc_list)
+    if data_type == 'Shotgun':
+        from .shotgun import process_project  # it uses the functions of this file
+        failed = process_project(dir_path, dataset_id, read_accessions(acc_list), as_single, threads, pathways,
+                                 clean, download_connections, parallel_samples)
+        if not failed:
+            print("Shotgun analysis finished successfully.")
+        return
+
+    verbose_print("Start download (1/6)")
+    download_data_from_sra(dir_path, acc_list, download_connections)
     
     data_json = {"dir_path": dir_path, "dataset_id": dataset_id}
     with open(json_file_path, "w") as jf: json.dump(data_json, jf)
 
     verbose_print("Start conversion (2/6)")
-    reads_data = sra_to_fastq(dir_path, as_single)
+    reads_data = sra_to_fastq(dir_path, as_single, threads, parallel_samples)
 
     if clean:
         verbose_print("Running KneadData cleaning...")
-        run_cleaning_pipeline(dir_path, threads=threads, backup=False)
+        run_cleaning_pipeline(dir_path, threads=threads, backup=False, parallel_samples=parallel_samples)
 
     data_json.update({
         "type": data_type,
@@ -315,55 +384,49 @@ def visualization(acc_list, dataset_id, data_type, verbose_print, specific_locat
     })
     with open(json_file_path, "w") as jf: json.dump(data_json, jf)
 
-    if data_type == '16S' or data_type == '18S':
-        verbose_print("Start 16S flow...")
-        create_manifest(reads_data)
-        verbose_print("Running FastQC + MultiQC for QC visualization...")
-        run_fastqc_multiqc(reads_data, dataset_id, threads=threads)
-        pickle.dump(reads_data, open(os.path.join(reads_data.dir_path, "reads_data.pkl"), "wb"))
-        print(f"QC visualization saved in {os.path.join(reads_data.dir_path, 'vis')}")
-        if reads_data.fwd and reads_data.rev:
-            print("Note: The data has both forward and reverse reads.\n"
-                  "Therefore, you must give the parameters 'trim' and 'trunc' of export() "
-                  "as comma-separated values (e.g. 13,13 150,200).")
-        else:
-            print("Note: The data has only a forward read.\n"
-                  "Therefore, you must give the parameters 'trim' and 'trunc' of export() "
-                  "as single integer values.")
-        return reads_data.dir_path
+    verbose_print("Start 16S flow...")
+    create_manifest(reads_data)
+    verbose_print("Running FastQC + MultiQC for QC visualization...")
+    run_fastqc_multiqc(reads_data, dataset_id, threads=threads_or_free(threads))
+    pickle.dump(reads_data, open(os.path.join(reads_data.dir_path, "reads_data.pkl"), "wb"))
+    print(f"QC visualization saved in {os.path.join(reads_data.dir_path, 'vis')}")
+    if reads_data.fwd and reads_data.rev:
+        print("Note: The data has both forward and reverse reads.\n"
+              "Therefore, you must give the parameters 'trim' and 'trunc' of export() "
+              "as comma-separated values (e.g. 13,13 150,200).")
     else:
-        verbose_print("Start Shotgun flow...")
-        metaphlan_extraction(reads_data, dataset_id, threads)
-        metaphlan_txt_csv(reads_data, dataset_id)
-        if pathways == "yes":
-            run_humann_pipeline(dir_path, dataset_id, threads)
-        print("Shotgun analysis finished successfully.")
+        print("Note: The data has only a forward read.\n"
+              "Therefore, you must give the parameters 'trim' and 'trunc' of export() "
+              "as single integer values.")
+    return reads_data.dir_path
 
 def visualization_continue_fastq(dataset_id, continue_path, data_type, verbose_print, specific_location, 
-                                  threads, pathways, clean):
+                                  threads, pathways, clean, parallel_samples: int = None):
     continue_path = Path(continue_path)
     
     if not (continue_path / "fastq").exists():
         print(f"Warning: Fastq directory not found in {continue_path}")
 
-    reads_data = sra_to_fastq(str(continue_path), as_single=False)
+    reads_data = sra_to_fastq(str(continue_path), as_single=False, threads=threads,
+                              parallel_samples=parallel_samples)
 
     if clean:
-        run_cleaning_pipeline(str(continue_path), threads=threads, backup=False)
+        run_cleaning_pipeline(str(continue_path), threads=threads, backup=False, parallel_samples=parallel_samples)
 
     if data_type in ['16S', '18S']:
          create_manifest(reads_data)
-         run_fastqc_multiqc(reads_data, dataset_id, threads=threads)
+         run_fastqc_multiqc(reads_data, dataset_id, threads=threads_or_free(threads))
          pickle.dump(reads_data, open(os.path.join(reads_data.dir_path, "reads_data.pkl"), "wb"))
     else:
-         metaphlan_extraction(reads_data, dataset_id, threads)
+         metaphlan_extraction(reads_data, dataset_id, threads, parallel_samples)
          metaphlan_txt_csv(reads_data, dataset_id)
          if pathways == "yes":
-             run_humann_pipeline(str(continue_path), dataset_id, threads)
+             run_humann_pipeline(str(continue_path), dataset_id, threads, parallel_samples)
 
-def visualization_continue(dataset_id, continue_path, data_type, verbose_print, specific_location, threads, pathways, clean):
+def visualization_continue(dataset_id, continue_path, data_type, verbose_print, specific_location, threads, pathways, clean,
+                           parallel_samples: int = None):
     if clean:
-        run_cleaning_pipeline(str(continue_path), threads=threads, backup=False)
+        run_cleaning_pipeline(str(continue_path), threads=threads, backup=False, parallel_samples=parallel_samples)
     
     try:
         with open(os.path.join(continue_path, 'metadata.json'), 'r') as jf:
@@ -374,10 +437,10 @@ def visualization_continue(dataset_id, continue_path, data_type, verbose_print, 
 
     if data_type in ['16S', '18S']:
          create_manifest(reads_data)
-         run_fastqc_multiqc(reads_data, dataset_id, threads=threads)
+         run_fastqc_multiqc(reads_data, dataset_id, threads=threads_or_free(threads))
          pickle.dump(reads_data, open(os.path.join(reads_data.dir_path, "reads_data.pkl"), "wb"))
     else:
-         metaphlan_extraction(reads_data, dataset_id, threads)
+         metaphlan_extraction(reads_data, dataset_id, threads, parallel_samples)
          metaphlan_txt_csv(reads_data, dataset_id)
          if pathways == "yes":
-             run_humann_pipeline(str(continue_path), dataset_id, threads)
+             run_humann_pipeline(str(continue_path), dataset_id, threads, parallel_samples)

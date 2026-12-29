@@ -2,7 +2,7 @@ import os
 import shutil
 from pathlib import Path
 from typing import Union
-from .utilities import run_cmd
+from .parallel_samples import KNEADDATA, input_gb, plan, run_samples
 
 def _validate_host_db(db_path: Union[str, Path]) -> Path:
     db_dir = Path(db_path)
@@ -19,70 +19,87 @@ def _validate_host_db(db_path: Union[str, Path]) -> Path:
 
     raise FileNotFoundError(f"[generate_dehost] Host DB not found in {db_dir}")
 
-def run_dehost_pipeline(dir_path: Union[str, Path], threads: int = 8):
+def find_host_db():
+    """The folder of the host database, or None if cleaning can't run."""
+    host_db_path = os.environ.get("YAMAS_HOST_DB")
+    if not host_db_path:
+        print("Warning: YAMAS_HOST_DB not set. Skipping.")
+        return None
+
+    try:
+        return _validate_host_db(host_db_path)
+    except FileNotFoundError as e:
+        print(e)
+        raise
+
+def group_samples(fastq_files) -> dict:
+    """{sample: its files}"""
+    samples = {}
+    for f in sorted(fastq_files):
+        if "_1.fastq" in f.name:
+            s = f.name.replace("_1.fastq", "")
+        elif "_2.fastq" in f.name:
+            s = f.name.replace("_2.fastq", "")
+        else:
+            s = f.stem
+        samples.setdefault(s, []).append(f)
+    return samples
+
+def kneaddata_command(files: list, sample_out_dir: Path, db_path: Path, threads: int) -> str:
+    # FIXED COMMAND: Bypass trimming to avoid Java memory crashes completely
+    cmd = [
+        "kneaddata",
+        f"--threads {threads}",
+        f"--reference-db {db_path}",
+        f"--output {sample_out_dir}",
+        "--bypass-trim", # Skip Trimmomatic (Solves memory crash + argument error)
+        "--bypass-trf"   # Skip TRF
+    ]
+
+    files = sorted(files)
+    if len(files) == 2:
+        cmd.append(f"--input1 {files[0]}")
+        cmd.append(f"--input2 {files[1]}")
+    elif len(files) == 1:
+        cmd.append(f"--input {files[0]}")
+
+    return " ".join(cmd) + f" > {sample_out_dir}/kneaddata.log 2>&1"
+
+def clean_files(files: list, sample_out_dir: Path) -> list:
+    """The final clean outputs of a sample, without the intermediate ones."""
+    return [f for f in sample_out_dir.glob("*.fastq")
+            if ("paired_" in f.name and "contam" not in f.name)
+            or (len(files) == 1 and "kneaddata.fastq" in f.name)]
+
+def run_dehost_pipeline(dir_path: Union[str, Path], threads: int = None, parallel_samples: int = None):
     base_dir = Path(dir_path)
     fastq_dir = base_dir / "fastq"
     knead_out_base = base_dir / "knead_out"
     knead_out_base.mkdir(parents=True, exist_ok=True)
     
-    host_db_path = os.environ.get("YAMAS_HOST_DB")
-    if not host_db_path:
-        print("Warning: YAMAS_HOST_DB not set. Skipping.")
+    valid_db_path = find_host_db()
+    if valid_db_path is None:
         return
 
-    try:
-        valid_db_path = _validate_host_db(host_db_path)
-    except FileNotFoundError as e:
-        print(e)
-        raise
-
-    fastq_files = sorted(list(fastq_dir.glob("*.fastq")) + list(fastq_dir.glob("*.fq")))
-    samples = {}
-    for f in fastq_files:
-        if "_1.fastq" in f.name:
-            s = f.name.replace("_1.fastq", "")
-            samples.setdefault(s, []).append(f)
-        elif "_2.fastq" in f.name:
-            s = f.name.replace("_2.fastq", "")
-            samples.setdefault(s, []).append(f)
-        else:
-            samples.setdefault(f.stem, []).append(f)
+    samples = group_samples(list(fastq_dir.glob("*.fastq")) + list(fastq_dir.glob("*.fq")))
 
     print(f"[KneadData] Found {len(samples)} samples.")
+    parallel_samples, sample_threads = plan(KNEADDATA, len(samples), threads, parallel_samples)
 
+    commands = {}
     for sample_name, files in samples.items():
         sample_out_dir = knead_out_base / sample_name
         sample_out_dir.mkdir(parents=True, exist_ok=True)
 
-        # FIXED COMMAND: Bypass trimming to avoid Java memory crashes completely
-        cmd = [
-            "kneaddata",
-            f"--threads {threads}",
-            f"--reference-db {valid_db_path}",
-            f"--output {sample_out_dir}",
-            "--bypass-trim", # Skip Trimmomatic (Solves memory crash + argument error)
-            "--bypass-trf"   # Skip TRF
-        ]
+        commands[sample_name] = kneaddata_command(files, sample_out_dir, valid_db_path, sample_threads)
 
-        files.sort()
-        if len(files) == 2:
-            cmd.append(f"--input1 {files[0]}")
-            cmd.append(f"--input2 {files[1]}")
-        elif len(files) == 1:
-            cmd.append(f"--input {files[0]}")
-        
-        full_cmd = " ".join(cmd) + f" > {sample_out_dir}/kneaddata.log 2>&1"
-        
-        print(f"[KneadData] Running safe mode: {full_cmd}")
-        run_cmd([full_cmd])
-        
+    run_samples(KNEADDATA, commands, knead_out_base, knead_out_base / "kneaddata.log", parallel_samples,
+                {name: input_gb(files) for name, files in samples.items()})
+
+    for sample_name, files in samples.items():
+        sample_out_dir = knead_out_base / sample_name
         clean_fastq_dir = base_dir / "fastq_clean"
         clean_fastq_dir.mkdir(parents=True, exist_ok=True)
         
-        # Robust copy: Look for the specific paired output files
-        for f in sample_out_dir.glob("*.fastq"):
-            # Only copy the final clean outputs (exclude intermediates)
-            if "paired_" in f.name and "contam" not in f.name:
-                shutil.copy2(str(f), str(clean_fastq_dir / f.name))
-            elif len(files) == 1 and "kneaddata.fastq" in f.name:
-                shutil.copy2(str(f), str(clean_fastq_dir / f.name))
+        for f in clean_files(files, sample_out_dir):
+            shutil.copy2(str(f), str(clean_fastq_dir / f.name))

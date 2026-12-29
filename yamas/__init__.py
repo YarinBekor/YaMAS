@@ -1,5 +1,7 @@
 import argparse
 import json
+import signal
+import sys
 from importlib.metadata import version, PackageNotFoundError # Modern replacement
 from .dataset_downloading import download
 from .dataset_downloading import continue_from
@@ -7,9 +9,21 @@ from .dataset_downloading import continue_from_fastq
 from .prerun_configs import set_environment
 from .dataset_downloading import download_qiita
 from .dataset_downloading import download_fastq
+from .parallel_download import connections_arg, DEFAULT_CONNECTIONS
+from .parallel_samples import auto_or_number
 
 
 def main():
+    # Show progress at once, also when the output goes to a file
+    sys.stdout.reconfigure(line_buffering=True)
+
+    # When YaMAS is stopped or its terminal closes, end the way Ctrl-C does: also stop the samples
+    # that are running. nohup ignores the closing of the terminal, and that stays so.
+    for name in ("SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number and signal.getsignal(number) == signal.SIG_DFL:
+            signal.signal(number, lambda received, frame: sys.exit(128 + received))
+
     # Initialize the argument parser with a description.
     parser = argparse.ArgumentParser(description='YMS package')
     
@@ -55,8 +69,15 @@ def main():
     parser.add_argument('--as_single', action='store_true', help='Process the data as single-end reads, instead of paired-end reads.')
    
    # Add arguments for running HUMAnN and specifying the number of threads.
-    parser.add_argument('--threads', type=int, default=8, help='Total threads for internal tools')
+    parser.add_argument('--threads', type=auto_or_number, default='auto', metavar='N|auto',
+                        help='Total threads for internal tools (default: %(default)s, the threads that are free now)')
+    parser.add_argument('--download-connections', type=connections_arg, default=DEFAULT_CONNECTIONS, metavar='N|auto',
+                        help='Connections shared by all files of a --download (default: %(default)s). '
+                             '"auto" tries several numbers during the download, measures the speed and keeps the best one.')
     parser.add_argument('--pathways', choices=['yes', 'no'], default='no', help='Generate HUMAnN pathways tables')
+    parser.add_argument('--parallel-samples', type=auto_or_number, default='auto', metavar='N|auto',
+                        help='Shotgun samples to process at the same time; they share --threads (default: %(default)s, '
+                             'the fastest for the free cores and memory of this computer)')
     
     parser.add_argument("--clean", action="store_true", help="Remove host reads with KneadData (with FastQC) before downstream steps.")
 
@@ -114,7 +135,8 @@ def main():
             acc_list= args.acc_list[0] if args.acc_list else None
             for dataset_name in args.download:
                 download(dataset_name, data_type, acc_list,args.verbose, specific_location,args.as_single, 
-                         threads=args.threads, pathways=args.pathways, clean=args.clean)
+                         threads=args.threads, pathways=args.pathways, clean=args.clean,
+                         download_connections=args.download_connections, parallel_samples=args.parallel_samples)
 
     if args.continue_from_fastq:
         dataset_id= args.continue_from_fastq[0]
@@ -124,7 +146,8 @@ def main():
         print(f"{continue_path}, {data_type}")
         if data_type == '16S' or data_type == '18S' or data_type == 'Shotgun':
             continue_from_fastq(dataset_id,continue_path, data_type, args.verbose, specific_location, 
-                                threads=args.threads, pathways=args.pathways, clean=args.clean)
+                                threads=args.threads, pathways=args.pathways, clean=args.clean,
+                                parallel_samples=args.parallel_samples)
         else:
         # Ensure that a dataset type is specified when downloading datasets.
             raise ValueError("Missing dataset type. Use --type 16S/18S/Shotgun")
@@ -135,7 +158,8 @@ def main():
         data_type = args.continue_from[2]
         if data_type=='16S' or data_type=='18S' or data_type=='Shotgun':
             continue_from(dataset_id,continue_path,data_type, args.verbose, specific_location,
-                          threads=args.threads, pathways=args.pathways, clean=args.clean)
+                          threads=args.threads, pathways=args.pathways, clean=args.clean,
+                                parallel_samples=args.parallel_samples)
         else:
             # Ensure that a dataset type is specified when downloading datasets.
             raise ValueError("Missing dataset type. Use --type 16S/18S/Shotgun")

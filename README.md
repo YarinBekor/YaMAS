@@ -7,6 +7,8 @@
 - [Output Structure](#output-structure)
 - [Downloading a project](#downloading-a-project)
     - [Download from NCBI SRA](#download-from-ncbi-sra)
+    - [Download speed: choosing the number of connections](#download-speed-choosing-the-number-of-connections)
+    - [Shotgun speed: processing while downloading](#shotgun-speed-processing-while-downloading)
     - [Continue data downloading](#continue-data-downloading)
     - [Download from ENA](#download-from-ena)
     - [Download using fastq files](#download-using-fastq-files)
@@ -190,7 +192,9 @@ fastqc -v
 | `--as_single` | Treat paired-end reads as single-end at the download stage |
 | `--pathways <yes/no>` | Enable HUMAnN3 for pathway profiling (Shotgun only) |
 | `--clean` | Run KneadData for host removal and QC (Shotgun only) |
-| `--threads <N>` | Number of threads to use |
+| `--threads <N/auto>` | Total number of threads (default: `auto`, the threads that are free now, up to 48 for one sample) |
+| `--parallel-samples <N/auto>` | Samples to process at the same time, sharing `--threads` (default: `auto`, the fastest for this computer) |
+| `--download-connections <N/auto>` | Connections shared by all files of a `--download` (1-100, default: `auto`, which measures the speed and picks the best) |
 | `--acc_list <FILE>` | Path to a file with one accession per line |
 | `--verbose` | Print detailed progress information |
 | `--continue_from_fastq <ID> <PATH> <TYPE>` | Continue processing from an existing FASTQ folder |
@@ -207,7 +211,7 @@ After running YaMAS, the project folder will contain:
 ```
 <PROJECT_ID>-<DATE>_<TIME>/
 │
-├── sra/                      # Raw SRA files (from prefetch)
+├── sra/                      # Raw SRA files
 ├── fastq_raw/                # Original FASTQ files (before any QC or host removal)
 ├── fastq_clean/              # Clean FASTQ files (after KneadData, if --clean is used)
 ├── fastq/                    # Active FASTQ folder used for downstream steps
@@ -268,6 +272,90 @@ To download multiple accessions using a list file:
 ```bash
 yamas --download --type 16S --acc_list /path/to/accessions.txt --verbose
 ```
+
+### Download speed: choosing the number of connections
+
+YaMAS cuts every SRA file into 5 MB pieces and downloads them over many connections at once. The number of connections is shared by the whole project, not opened per file. Every file is checked with `vdb-validate`, and any run that can't be downloaded this way is downloaded with `prefetch` instead.
+
+```bash
+# Default: YaMAS finds the best number for this server and network
+yamas --download PRJNA633959 --type 16S
+
+# Use a number you already know
+yamas --download PRJNA633959 --type 16S --download-connections 60
+```
+
+YaMAS starts at 30 connections, measures the speed for about 15 seconds, and then tries 60 and 100. It moves up only while the gain is worth the extra connections and there are few errors. The test runs on the real download, so nothing is downloaded twice. In a long download it repeats the test every 5 minutes, because the speed of a network changes. It prints the result:
+
+```
+  30 connections: 31.6 MB/s, 0 errors
+  60 connections: 52.1 MB/s, 0 errors
+Selected 60 connections (52.1 MB/s).
+```
+
+A small download may end before the test does; it then uses the best number found so far, or 30.
+
+#### Instructions for AI agents
+
+1. Don't pass `--download-connections` unless the user gave a number, and don't write your own speed test.
+2. Read the `Selected N connections` line and tell the user the number and the speed.
+3. If the speed is low (below about 10 MB/s) with every number, the network is the limit, not YaMAS. Tell the user.
+4. Run one `yamas --download` at a time. Each process opens its own connections, so parallel runs multiply the load and spoil the measurement.
+
+### Shotgun speed: processing while downloading
+
+YaMAS adapts to the computer it runs on. No flags are needed:
+
+```bash
+yamas --download PRJNA650244 --type Shotgun --pathways yes
+```
+
+**A sample doesn't wait for the others.** As soon as it is downloaded it goes through all its steps, while the next samples are still downloading:
+
+```
+sample 1:  download → FASTQ → KneadData → MetaPhlAn → HUMAnN
+sample 2:      download → FASTQ → KneadData → MetaPhlAn → HUMAnN
+sample 3:          download → FASTQ → KneadData → MetaPhlAn → HUMAnN
+                                                                └→ merged tables
+```
+
+The commands and the merged tables are the same as when every step waits for all the samples. YaMAS decides if a project is paired-end by its first three FASTQ files, so it downloads the first runs before the others, and then goes from the largest run to the smallest.
+
+**Several samples run together.** Parts of KneadData, MetaPhlAn and HUMAnN use a single core, so one sample can't use a large computer, however many threads it gets. Each time a sample is ready for a step, YaMAS checks which threads and how much memory are free, and calculates how many threads to give it so that the whole project finishes first. It prints every choice:
+
+```
+Free now: 96 threads, 212 of 263 GB of memory. Every sample goes on to its next step as soon as it can.
+  -> MetaPhlAn: processing SRR13077868 with 13 threads (4 running)...
+```
+
+On a small computer the same calculation gives one sample at a time. `--continue_from` and `--continue_from_fastq` also run several samples together, but step by step.
+
+To protect the computer:
+
+- 20% of the memory always stays free, and another sample starts only if there is memory and disk space for it.
+- Threads that other users take at that moment are not counted as free, and the samples run with low priority (`nice`), so programs of other users go first.
+- Limits of containers and job schedulers (cgroups) are respected.
+
+If the system doesn't report its memory (macOS), samples run one at a time.
+
+Expected use of one sample of 2.1 million read pairs, the basis of the calculation:
+
+| Step | Memory | Time that more threads don't shorten |
+|---|---|---|
+| KneadData | 5 GB | 35 of 43 seconds with 24 threads |
+| MetaPhlAn | 20 GB | 112 of 134 seconds with 24 threads |
+| HUMAnN | 13 GB | 11 of 20 minutes with 24 threads |
+
+A sample that computes nothing for 10 minutes is stuck (DIAMOND, inside HUMAnN, did this once in our tests). YaMAS stops it and starts it once more. If a sample fails, the others continue, and it is reported at the end. If it failed in HUMAnN, the separate tables of the other samples are kept next to the merged ones. The messages of the tools are in `fasterq-dump.log`, `knead_out/`, `qza/<dataset_id>_metaphlan.log` and `humann_results/<dataset_id>_humann.log`.
+
+To choose yourself, use `--parallel-samples N` (`1` is one sample at a time) and `--threads N`, the total that the samples share. These also work with `--continue_from` and `--continue_from_fastq`.
+
+#### Instructions for AI agents
+
+1. Don't pass `--threads`, `--parallel-samples` or `--download-connections` unless the user gave a value. The defaults already check the computer and choose.
+2. Run one `yamas` process at a time. Two processes would each count the same free cores.
+3. Tell the user how it progresses: the `finished` lines show which samples completed which step.
+4. At the end, look for `failed for` in the output and report every failed sample. `Shotgun analysis finished successfully.` is printed only if nothing failed.
 
 ### Continue data downloading
 
