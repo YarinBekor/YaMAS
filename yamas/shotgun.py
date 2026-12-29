@@ -1,7 +1,7 @@
 """Process a Shotgun project while it downloads.
 
 Every sample goes through all its steps on its own, as soon as it is downloaded:
-fasterq-dump, KneadData (with --clean), MetaPhlAn and HUMAnN (with --pathways yes).
+fasterq-dump, KneadData (with --clean), MetaPhlAn with its read counts, and HUMAnN (with --pathways yes).
 The commands and the final tables are the same as when every step waits for all the
 samples; only what depends on the whole project waits:
   - whether it is paired-end, which the first three FASTQ names tell;
@@ -16,18 +16,20 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
-from .create_visualization import (CLEAN_UNTIL_DONE, METAPHLAN_INDEX, fasterq_dump_command, is_paired,
-                                   merge_profiles, metaphlan_command, metaphlan_install_command,
+from .create_visualization import (CLEAN_UNTIL_DONE, METAPHLAN_INDEX, count_command, fasterq_dump_command,
+                                   is_paired, merge_profiles, metaphlan_command, metaphlan_install_command,
                                    metaphlan_samples, metaphlan_txt_csv, move_from_ncbi_folder,
                                    name_after_cleaning, sra_file)
 from .generate_dehost import clean_files, find_host_db, group_samples, kneaddata_command
 from .generate_pathways import find_profile, group_samples as group_for_humann, humann_command, join_humann_tables
 from .parallel_download import download_runs
-from .parallel_samples import FASTERQ_DUMP, HUMANN, KNEADDATA, METAPHLAN, Task, Tool, input_gb, run_tasks, say
+from .parallel_samples import (FASTERQ_DUMP, HUMANN, KNEADDATA, METAPHLAN, READ_COUNTS, Task, Tool, input_gb,
+                               run_tasks, say)
+from .shotgun_counts import add_read_counts, samples_to_count
 from .utilities import ReadsData
 
 METAPHLAN_DB = Tool("MetaPhlAn database", 1, 1, 1, may_idle=True)
-STEPS = [tool.name for tool in (METAPHLAN_DB, FASTERQ_DUMP, KNEADDATA, METAPHLAN, HUMANN)]
+STEPS = [tool.name for tool in (METAPHLAN_DB, FASTERQ_DUMP, KNEADDATA, METAPHLAN, READ_COUNTS, HUMANN)]
 DISK_PER_DOWNLOADED_GB = 8  # the SRA file and its FASTQ files, compared to the SRA file
 
 
@@ -115,6 +117,7 @@ class _Project:
                      KNEADDATA.name: self.knead_dir / "kneaddata.log",
                      METAPHLAN.name: self.qza_dir / f"{dataset_id}_metaphlan.log",
                      METAPHLAN_DB.name: self.qza_dir / f"{dataset_id}_metaphlan.log",
+                     READ_COUNTS.name: self.qza_dir / f"{dataset_id}_read_counts.log",
                      HUMANN.name: self.humann_dir / f"{dataset_id}_humann.log"}
 
         self.downloading = set(accessions)
@@ -296,13 +299,19 @@ class _Project:
 
         def after_sample(name):
             left.discard(name)
-            return [] if left else self._pathways(files)
+            return self._count_reads(name) + ([] if left else self._pathways(files))
 
         tasks = [self._task(self.metaphlan, name,
                             lambda threads, n=name, r=reads: metaphlan_command(str(self.dir_path), n, r, threads),
                             reads, lambda succeeded, n=name: after_sample(n))
                  for name, reads in samples]
         return tasks or self._pathways(files)
+
+    def _count_reads(self, name: str) -> list:
+        if name not in samples_to_count(str(self.dir_path)):
+            return []
+        return [self._task(READ_COUNTS, name, lambda _: count_command(str(self.dir_path), name), [],
+                           lambda succeeded: [])]
 
     def _pathways(self, files: list) -> list:
         if self.pathways != "yes":
@@ -339,6 +348,7 @@ def process_project(dir_path: str, dataset_id: str, accessions: list, as_single:
     project.use_clean_files()
 
     merge_profiles(dir_path, dataset_id)
+    add_read_counts(dir_path, dataset_id)
     metaphlan_txt_csv(ReadsData(dir_path, fwd=True, rev=bool(project.paired)), dataset_id)
     if pathways == "yes":
         if project.humann_samples:
@@ -347,7 +357,8 @@ def process_project(dir_path: str, dataset_id: str, accessions: list, as_single:
         else:
             print(f"[HUMAnN] No FASTQ files found in {project.fastq_dir}. Aborting.")
 
-    failed = [task for task in failed if task.tool.name != METAPHLAN_DB.name]
+    # add_read_counts() already told about samples without counts; all their other results are complete
+    failed = [task for task in failed if task.tool.name not in (METAPHLAN_DB.name, READ_COUNTS.name)]
     missing = [a for a in accessions if a not in project.arrived]
     if missing:
         print(f"[Download] Warning: failed for {len(missing)} run(s): {' '.join(missing)}")

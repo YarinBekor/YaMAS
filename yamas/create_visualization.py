@@ -16,7 +16,8 @@ from pathlib import Path
 
 from .generate_dehost import run_dehost_pipeline  
 from .parallel_download import download_runs, DEFAULT_CONNECTIONS
-from .parallel_samples import FASTERQ_DUMP, METAPHLAN, input_gb, plan, run_samples, threads_or_free
+from .parallel_samples import FASTERQ_DUMP, METAPHLAN, READ_COUNTS, input_gb, plan, run_samples, threads_or_free
+from .shotgun_counts import add_read_counts, read_stats_command, samples_to_count
 from typing import Union
 
 CONDA_PREFIX = os.environ.get("CONDA_PREFIX", None)
@@ -261,7 +262,19 @@ def metaphlan_extraction(reads_data, dataset_id, threads=None, parallel_samples=
         print(f"[MetaPhlAn] Warning: {len(failed)} of {len(samples)} samples failed: {' '.join(failed)}")
 
     merge_profiles(dir_path, dataset_id)
+    count_reads(dir_path, dataset_id, threads)
     return failed
+
+def count_command(dir_path: str, name: str) -> str:
+    return read_stats_command(dir_path, name, METAPHLAN_INDEX, metaphlan_db_param())
+
+def count_reads(dir_path: str, dataset_id: str, threads=None):
+    """Estimated read counts next to the % table (see shotgun_counts.py)."""
+    names = samples_to_count(dir_path)
+    together = plan(READ_COUNTS, len(names), threads)[0] if names else 1
+    run_samples(READ_COUNTS, {name: count_command(dir_path, name) for name in names}, os.path.join(dir_path, "qza"),
+                os.path.join(dir_path, "qza", f"{dataset_id}_read_counts.log"), together)
+    add_read_counts(dir_path, dataset_id)
 
 def metaphlan_txt_csv(reads_data, dataset_id):
     export_path = os.path.join(reads_data.dir_path, "export")

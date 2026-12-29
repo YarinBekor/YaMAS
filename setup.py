@@ -17,7 +17,7 @@ setuptools.setup(
     name="YMS",
     long_description=long_description,
     long_description_content_type='text/markdown',
-    version="2.0.0",
+    version="2.1.0",
     author="Yarin Bekor, Shani Finkelstein, Ofir Aharoni, Kfir Yaakov Pinto",
     author_email="yarin.bekor@gmail.com, shaninn123@gmail.com, ofir.aharoni5@gmail.com, kfirpinto@gmail.com",
     description="YOLO Microbiome Analysis System",

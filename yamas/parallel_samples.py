@@ -54,6 +54,7 @@ FASTERQ_DUMP = Tool("fasterq-dump", 1, 2, 12, disk_factor=16, max_together=5, re
                     threads=6)
 KNEADDATA = Tool("KneadData", 5, 35, 190, disk_factor=4, max_together=5)
 METAPHLAN = Tool("MetaPhlAn", 20, 112, 580, retry_option=" --force")
+READ_COUNTS = Tool("Read counts", 5, 73, 0, threads=1)
 HUMANN = Tool("HUMAnN", 13, 679, 11880, disk_factor=5.5)
 
 
