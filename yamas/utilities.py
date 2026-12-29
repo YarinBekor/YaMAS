@@ -2,36 +2,49 @@ import os
 import subprocess
 from dataclasses import dataclass
 
-
 @dataclass(frozen=True)
 class ReadsData:
     dir_path: str
     fwd: bool = True
     rev: bool = False
 
-def run_cmd(command: list):
-    os.system(" ".join(command))
-
+def run_cmd(command: list, strict: bool = False, suppress_warnings: list = None):
+    """Executes a shell command.
+    
+    Args:
+        suppress_warnings: List of substrings. Any stderr line containing one of
+                           these strings will be silently dropped.
+    """
+    import sys
+    cmd_str = " ".join(command)
+    # print(f"Running: {cmd_str}") # Optional: Uncomment for debugging
+    if suppress_warnings:
+        result = subprocess.run(cmd_str, shell=True, stderr=subprocess.PIPE, text=True)
+        for line in result.stderr.splitlines():
+            if not any(pattern in line for pattern in suppress_warnings):
+                print(line, file=sys.stderr)
+        exit_code = result.returncode
+    else:
+        exit_code = os.system(cmd_str)
+    if exit_code != 0:
+        msg = f"Command '{cmd_str}' returned non-zero exit status {exit_code}."
+        if strict:
+            raise RuntimeError(msg)
+        print(f"Warning: {msg}")
 
 def qiime2_version():
-    o, e = run_cmd(["conda", "env", "list"])
-    qiime_version = ""
-    for env_1 in o.split("\n"):
-        for env_2 in env_1.split("/"):
-            if "qiime2" in env_2 and " " not in env_2:
-                qiime_version = env_2
-    return qiime_version
-
+    """
+    Legacy function kept for reference. No longer needed since QIIME2
+    dependency has been removed. Returns a placeholder string.
+    """
+    return "qiime2-removed"
 
 def download_classifier_url():
-    return f"https://data.qiime2.org/{qiime2_version().split('-')[1]}/common/gg-13-8-99-nb-classifier.qza"
-
+    """Return a URL hint for downloading a vsearch-compatible reference database."""
+    return ("https://www.arb-silva.de/download/archive/qiime/ or "
+            "ftp://greengenes.microbio.me/greengenes_release/ "
+            "(download a FASTA formatted for vsearch --sintax)")
 
 def check_conda_qiime2():
-    conda_prefix = os.environ.get("CONDA_PREFIX", None)
-    if conda_prefix is None:
-        raise Exception("Tha package can work only on CONDA environment QIIME2.")
-    if os.path.split(conda_prefix)[-1].split("-")[0] != "qiime2":
-        raise EnvironmentError("The package must work on qiime2 environment. "
-                               "\nActivate the requested environment, "
-                               "or create it with 'conda install -c qiime2 qiime2'")
+    """No-op. QIIME2 is no longer required — kept for backward compatibility."""
+    pass

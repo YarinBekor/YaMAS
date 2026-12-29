@@ -1,23 +1,40 @@
 import argparse
 import json
-import pkg_resources
+import signal
+import sys
+from importlib.metadata import version, PackageNotFoundError # Modern replacement
 from .dataset_downloading import download
 from .dataset_downloading import continue_from
 from .dataset_downloading import continue_from_fastq
-from .export_data import export
 from .prerun_configs import set_environment
 from .dataset_downloading import download_qiita
 from .dataset_downloading import download_fastq
+from .parallel_download import connections_arg, DEFAULT_CONNECTIONS
+from .parallel_samples import auto_or_number
 
 
 def main():
+    # Show progress at once, also when the output goes to a file
+    sys.stdout.reconfigure(line_buffering=True)
+
+    # When YaMAS is stopped or its terminal closes, end the way Ctrl-C does: also stop the samples
+    # that are running. nohup ignores the closing of the terminal, and that stays so.
+    for name in ("SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number and signal.getsignal(number) == signal.SIG_DFL:
+            signal.signal(number, lambda received, frame: sys.exit(128 + received))
+
     # Initialize the argument parser with a description.
     parser = argparse.ArgumentParser(description='YMS package')
     
-
-    # Add an argument for displaying the version of the YMS package.
+    # Modern version check for Python 3.13
+    try:
+        pkg_version = version("YMS")
+    except PackageNotFoundError:
+        pkg_version = "unknown"
+        
     parser.add_argument('-v', '--version', action='version',
-                        version='%(prog)s {version}'.format(version=pkg_resources.require("YMS")[0].version))
+                        version='%(prog)s {version}'.format(version=pkg_version))
 
     parser.add_argument('--ready',nargs=1,choices=['Ubuntu', 'CentOS'], help='Type of Operating system')
 
@@ -40,6 +57,9 @@ def main():
     parser.add_argument('--export', nargs=6, metavar=("origin_dir_path", "data_type", "start", "end", "classifier_file", "threads"),
                         help="Must provide: origin_dir_path, data_type, start, end, classifier_file, threads")
 
+    parser.add_argument('--export-as-single', action='store_true',
+                        help='Force single-end processing even if reverse reads exist (useful for salvaging data with no PE overlap)')
+
     # Add an argument for specifying the path to a configuration file.
     parser.add_argument('--config', help='Path to config file')
 
@@ -49,13 +69,21 @@ def main():
     parser.add_argument('--as_single', action='store_true', help='Process the data as single-end reads, instead of paired-end reads.')
    
    # Add arguments for running HUMAnN and specifying the number of threads.
-    parser.add_argument('--threads', type=int, default=8, help='Total threads for internal tools')
+    parser.add_argument('--threads', type=auto_or_number, default='auto', metavar='N|auto',
+                        help='Total threads for internal tools (default: %(default)s, the threads that are free now)')
+    parser.add_argument('--download-connections', type=connections_arg, default=DEFAULT_CONNECTIONS, metavar='N|auto',
+                        help='Connections shared by all files of a --download (default: %(default)s). '
+                             '"auto" tries several numbers during the download, measures the speed and keeps the best one.')
     parser.add_argument('--pathways', choices=['yes', 'no'], default='no', help='Generate HUMAnN pathways tables')
+    parser.add_argument('--parallel-samples', type=auto_or_number, default='auto', metavar='N|auto',
+                        help='Shotgun samples to process at the same time; they share --threads (default: %(default)s, '
+                             'the fastest for the free cores and memory of this computer)')
     
+    parser.add_argument("--clean", action="store_true", help="Remove host reads with KneadData (with FastQC) before downstream steps.")
 
     # Parse the command line arguments.
     args = parser.parse_args()
-    
+
     if args.ready:
         set_environment(args.ready[0])
 
@@ -66,13 +94,18 @@ def main():
         specific_location = config.get('specific_location')
     else:
         # If no config file path is provided, use the default configuration bundled with the package.
-        config_path = pkg_resources.resource_filename(__name__, "config.json")
+        # Fixed for Python 3.13 (removes pkg_resources warning)
+        import importlib.resources
+        config_path = importlib.resources.files(__name__) / "config.json"
         with open(config_path) as f:
             config = json.load(f)
         specific_location = config.get('specific_location')
 
     if args.export:
         try:
+            # MOVED IMPORT HERE: Lazy load only if export is requested
+            from .export_data import export
+            
             # Extract export parameters from the command line arguments.
             origin_dir = args.export[0]
             data_type= args.export[1]
@@ -82,7 +115,11 @@ def main():
             threads = args.export[5]
 
             # Call the export function with the specified parameters.
-            export(origin_dir,data_type,trim, trunc, classifier_file, threads)
+            export(origin_dir, data_type, trim, trunc, classifier_file, threads, 
+                   force_single_end=args.export_as_single)
+        except ImportError as e:
+            print(f"Error: Could not import export dependencies ({e}). "
+                  "Ensure biopython, cutadapt, and other 16S deps are installed.")
         except IndexError:
             # Handle the case where the number of export arguments is insufficient.
             print(f"missing {len(args.export)-1} arguments")
@@ -98,7 +135,8 @@ def main():
             acc_list= args.acc_list[0] if args.acc_list else None
             for dataset_name in args.download:
                 download(dataset_name, data_type, acc_list,args.verbose, specific_location,args.as_single, 
-                         threads=args.threads, pathways=args.pathways)
+                         threads=args.threads, pathways=args.pathways, clean=args.clean,
+                         download_connections=args.download_connections, parallel_samples=args.parallel_samples)
 
     if args.continue_from_fastq:
         dataset_id= args.continue_from_fastq[0]
@@ -108,7 +146,8 @@ def main():
         print(f"{continue_path}, {data_type}")
         if data_type == '16S' or data_type == '18S' or data_type == 'Shotgun':
             continue_from_fastq(dataset_id,continue_path, data_type, args.verbose, specific_location, 
-                                threads=args.threads, pathways=args.pathways)
+                                threads=args.threads, pathways=args.pathways, clean=args.clean,
+                                parallel_samples=args.parallel_samples)
         else:
         # Ensure that a dataset type is specified when downloading datasets.
             raise ValueError("Missing dataset type. Use --type 16S/18S/Shotgun")
@@ -119,12 +158,24 @@ def main():
         data_type = args.continue_from[2]
         if data_type=='16S' or data_type=='18S' or data_type=='Shotgun':
             continue_from(dataset_id,continue_path,data_type, args.verbose, specific_location,
-                          threads=args.threads, pathways=args.pathways)
- 
+                          threads=args.threads, pathways=args.pathways, clean=args.clean,
+                                parallel_samples=args.parallel_samples)
         else:
             # Ensure that a dataset type is specified when downloading datasets.
             raise ValueError("Missing dataset type. Use --type 16S/18S/Shotgun")
-        
+
+    if args.qiita:
+        fastq_path = args.qiita[0]
+        metadata_path = args.qiita[1]
+        data_type = args.qiita[2]
+        download_qiita(fastq_path, metadata_path, data_type, args.verbose)
+
+    if args.fastq:
+        fastq_path = args.fastq[0]
+        barcode_path = args.fastq[1]
+        metadata_path = args.fastq[2]
+        data_type = args.fastq[3]
+        download_fastq(fastq_path, barcode_path, metadata_path, data_type, args.verbose)
         
         
 if __name__ == "__main__":

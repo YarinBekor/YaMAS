@@ -2,330 +2,523 @@ from __future__ import annotations
 
 import csv
 import datetime
+import glob
 import os
 import pickle
-import re
-
 import pandas as pd
-from biom import Table, load_table
-import qiime2 as q2
-from skbio import TreeNode
-from Bio import Phylo
+from collections import defaultdict
 
-from .utilities import ReadsData, run_cmd, download_classifier_url, check_conda_qiime2
+from .utilities import ReadsData, run_cmd
 
 nodes_names = []
 
 
-def trim_trunc_check(reads_data: ReadsData, trim: int | tuple[int, int], trunc: int | tuple[int, int]):
-    if reads_data.fwd and reads_data.rev:
-        if not isinstance(trim, tuple) or not isinstance(trunc, tuple):
-            raise TypeError("The read consist of both forward and reverse, "
-                            "so 'trim' and 'trunc' must be tuples of integers.\n"
-                            f"Got {type(trim)}, {type(trunc)}.")
+# ---------------------------------------------------------------------------
+# Helper: reference database path
+# ---------------------------------------------------------------------------
 
-        if len(trim) != 2 or len(trunc) != 2:
-            raise ValueError("The read consist of both forward and reverse, "
-                             "so 'trim' and 'trunc' must be tuples of 2 integers.\n"
-                             f"Got tuples of length {len(trim)}, {len(trunc)}.")
-    if not isinstance(trim, int) or not isinstance(trunc, int):
-        raise TypeError("The read consist of only forward, "
-                        "so 'trim' and 'trunc' must be integers.\n"
-                        f"Got {type(trim)}, {type(trunc)}.")
+def _reference_db_path(classifier_path: str):
+    """Return the classifier/reference FASTA path.
 
-
-# TODO add to download 18S
-def classifier_exists(classifier_path: str):
-    if not (os.path.exists(classifier_path) and os.path.isfile(classifier_path)):
-        raise FileNotFoundError("Classifier not found! Please give the right path to the classifier.\n"
-                                f"Download it from: 16S: {download_classifier_url()}\n")
+    For the new standalone pipeline the user supplies a FASTA reference
+    database (e.g. the SILVA or GreenGenes FASTA formatted for vsearch
+    --sintax).  The argument name is kept as 'classifier' for CLI
+    backwards-compatibility.
+    """
+    if not os.path.exists(classifier_path):
+        raise FileNotFoundError(
+            f"Reference database not found at: {classifier_path}\n"
+            "Please supply a vsearch-compatible FASTA reference "
+            "(e.g. silva_138_99_sintax.fasta or gg_13_8_99_sintax.fasta)."
+        )
+    return classifier_path
 
 
-def qiime_dada2(reads_data: ReadsData, input_path: str,
-                left: int | tuple[int, int], right: int | tuple[int, int], threads: int = 12):
+# ---------------------------------------------------------------------------
+# Step 1 – Quality trimming with cutadapt  (replaces qiime dada2 trimming)
+# ---------------------------------------------------------------------------
+
+def trim_reads(reads_data: ReadsData, left, right, threads: int = 12):
+    """Trim/truncate FASTQ reads with cutadapt.
+
+    *left*  = bases to trim from the 5' end
+    *right* = length to truncate to
+
+    Can be:
+    - Single-end: integer (e.g., "13" or 13)
+    - Paired-end: comma-separated (e.g., "13,13" or "150,200")
+    """
+    def parse_param(param_str, paired):
+        """Parse trim/trunc parameter, handling both single and comma-separated formats."""
+        param_str = str(param_str).strip()
+        if ',' in param_str:
+            parts = [int(p.strip()) for p in param_str.split(',')]
+            if len(parts) != 2:
+                raise ValueError(f"Expected 1 or 2 values, got {len(parts)}")
+            return parts[0], parts[1]
+        else:
+            val = int(param_str)
+            if paired:
+                raise ValueError(
+                    f"Paired-end data requires comma-separated values "
+                    f"(e.g., 'trim' as '13,13' not '13'). "
+                    f"To process as single-end, use --export-as-single flag."
+                )
+            return val, None
+
     paired = reads_data.fwd and reads_data.rev
+    fastq_dir = os.path.join(reads_data.dir_path, "fastq")
+    trimmed_dir = os.path.join(reads_data.dir_path, "qza", "trimmed")
+    os.makedirs(trimmed_dir, exist_ok=True)
 
-    trim_range = ["--p-trim-left-f", str(left.split(',')[0]), "--p-trim-left-r", str(left.split(',')[1])] if paired \
-        else ["--p-trim-left", str(left)]
-    trunc_range = ["--p-trunc-len-f", str(right.split(',')[0]), "--p-trunc-len-r", str(right.split(',')[1])] if paired \
-        else ["--p-trunc-len", str(right)]
+    fastq_files = sorted(
+        f for f in os.listdir(fastq_dir)
+        if f.endswith(".fastq") or f.endswith(".fq")
+    )
 
-    command = [
-                  "qiime", "dada2", "denoise-paired" if paired else "denoise-single",
-                  "--i-demultiplexed-seqs", input_path,
-              ] + trim_range + trunc_range + [
-                  "--o-table", os.path.join(reads_data.dir_path, "qza", "dada2_table.qza"),
-                  "--p-n-threads", str(threads),
-                  "--p-chimera-method", "consensus",
-                  "--o-representative-sequences", os.path.join(reads_data.dir_path, "qza", "dada2_rep-seqs.qza"),
-                  "--o-denoising-stats", os.path.join(reads_data.dir_path, "qza", "dada2_denoising-stats.qza"),
-                  "--verbose"
-              ]
-    run_cmd(command)
+    if paired:
+        trim_f, trim_r = parse_param(left, paired=True)
+        trunc_f, trunc_r = parse_param(right, paired=True)
+        
+        r1_files = [f for f in fastq_files if "_1.fastq" in f or "_1.fq" in f]
+        for r1 in r1_files:
+            r2 = r1.replace("_1.fastq", "_2.fastq").replace("_1.fq", "_2.fq")
+            if r2 not in fastq_files:
+                continue
+            out1 = os.path.join(trimmed_dir, r1)
+            out2 = os.path.join(trimmed_dir, r2)
+            cmd = (
+                f"cutadapt"
+                f" -u {trim_f} -U {trim_r}"
+                f" -l {trunc_f} -L {trunc_r}"
+                f" -j {threads}"
+                f" -o {out1} -p {out2}"
+                f" {os.path.join(fastq_dir, r1)} {os.path.join(fastq_dir, r2)}"
+            )
+            run_cmd([cmd])
+    else:
+        trim_val, _ = parse_param(left, paired=False)
+        trunc_val, _ = parse_param(right, paired=False)
+        
+        # NEW: In single-end mode, use ONLY forward reads to prevent garbage ASVs
+        # from reverse-complement sequences inflating the feature table.
+        # When PE fails and we Fall back to SE, reverse reads are discarded.
+        r1_files = [f for f in fastq_files if "_1.fastq" in f or "_1.fq" in f]
+        
+        # Fallback: if data was genuinely single-end (no _1/_2 suffixes), process all
+        if not r1_files:
+            r1_files = fastq_files
+        
+        for fq in r1_files:
+            out = os.path.join(trimmed_dir, fq)
+            cmd = (
+                f"cutadapt"
+                f" -u {trim_val}"
+                f" -l {trunc_val}"
+                f" -j {threads}"
+                f" -o {out}"
+                f" {os.path.join(fastq_dir, fq)}"
+            )
+            run_cmd([cmd])
 
-
-def cluster_features(reads_data: ReadsData):
-    qza_path = lambda filename: os.path.join(reads_data.dir_path, "qza", filename)
-    command = [
-        "qiime", "vsearch", "cluster-features-de-novo",
-        "--i-table", qza_path("dada2_table.qza"),
-        "--i-sequences", qza_path("dada2_rep-seqs.qza"),
-        "--p-perc-identity", "0.99",
-        "--o-clustered-table", qza_path("table-dn-99.qza"),
-        "--o-clustered-sequences", qza_path("rep-seqs-dn-99.qza")
-    ]
-    run_cmd(command)
-
-
-def assign_taxonomy(reads_data: ReadsData, data_type, classifier_path: str):
-    if data_type == '16S':
-        qza_path = lambda filename: os.path.join(reads_data.dir_path, "qza", filename)
-        command = [
-            "qiime", "feature-classifier", "classify-sklearn",
-            "--i-reads", qza_path("rep-seqs-dn-99.qza"),
-            "--i-classifier", classifier_path,
-            "--o-classification", qza_path("gg-13-8-99-nb-classified.qza")
-        ]
-        run_cmd(command)
-
-    if data_type == '18S':
-        qza_path = lambda filename: os.path.join(reads_data.dir_path, "qza", filename)
-        command = [
-            "qiime", "feature-classifier", "classify-sklearn",
-            "--i-reads", qza_path("rep-seqs-dn-99.qza"),
-            "--i-classifier", classifier_path,
-            "--o-classification", qza_path("silva-132-99-nb-classifier.qza")
-        ]
-        run_cmd(command)
-
-
-def clean_taxonomy1(reads_data: ReadsData, data_type):
-    if data_type == '16S':
-        qza_path = lambda filename: os.path.join(reads_data.dir_path, "qza", filename)
-        command = [
-            "qiime", "taxa", "filter-table",
-            "--i-table", qza_path("table-dn-99.qza"),
-            "--i-taxonomy", qza_path("gg-13-8-99-nb-classified.qza"),
-            "--p-exclude", "mitochondria,chloroplast",
-            "--o-filtered-table", qza_path("clean_table.qza")
-        ]
-        run_cmd(command)
-
-    if data_type == '18':
-        qza_path = lambda filename: os.path.join(reads_data.dir_path, "qza", filename)
-        command = [
-            "qiime", "taxa", "filter-table",
-            "--i-table", qza_path("table-dn-99.qza"),
-            "--i-taxonomy", qza_path("silva-132-99-nb-classifier.qza"),
-            "--p-exclude", "mitochondria,chloroplast",
-            "--o-filtered-table", qza_path("clean_table.qza")
-        ]
-        run_cmd(command)
+    return trimmed_dir
 
 
-def clean_taxonomy2(reads_data: ReadsData):
-    qza_path = lambda filename: os.path.join(reads_data.dir_path, "qza", filename)
-    command = [
-        "qiime", "feature-table", "filter-features",
-        "--i-table", qza_path("clean_table.qza"),
-        "--p-min-samples", "3",
-        "--p-min-frequency", "10",
-        "--o-filtered-table", qza_path("feature-frequency-filtered-table.qza")
-    ]
-    run_cmd(command)
+# ---------------------------------------------------------------------------
+# Step 2 – Dereplication + denoising + chimera removal with vsearch
+#           (replaces qiime dada2 denoise + qiime vsearch cluster)
+# ---------------------------------------------------------------------------
+
+def dereplicate_and_denoise(reads_data: ReadsData, trimmed_dir: str, threads: int = 12):
+    """Merge PE (if needed), dereplicate, denoise, cluster at 99%, remove chimeras."""
+    paired = reads_data.fwd and reads_data.rev
+    qza_dir = os.path.join(reads_data.dir_path, "qza")
+    merged_dir = os.path.join(qza_dir, "merged")
+    os.makedirs(merged_dir, exist_ok=True)
+
+    trimmed_files = sorted(
+        f for f in os.listdir(trimmed_dir)
+        if f.endswith(".fastq") or f.endswith(".fq")
+    )
+
+    # --- 2a. Merge paired ends (if paired) ---
+    if paired:
+        r1_files = [f for f in trimmed_files if "_1.fastq" in f or "_1.fq" in f]
+        for r1 in r1_files:
+            r2 = r1.replace("_1.fastq", "_2.fastq").replace("_1.fq", "_2.fq")
+            sample = r1.replace("_1.fastq", "").replace("_1.fq", "")
+            merged_out = os.path.join(merged_dir, f"{sample}_merged.fastq")
+            cmd = (
+                f"vsearch --fastq_mergepairs {os.path.join(trimmed_dir, r1)}"
+                f" --reverse {os.path.join(trimmed_dir, r2)}"
+                f" --fastqout {merged_out}"
+                f" --threads {threads}"
+            )
+            run_cmd([cmd])
+        input_dir = merged_dir
+    else:
+        input_dir = trimmed_dir
+
+    # --- 2b. Concatenate all samples into one FASTA for global dereplication ---
+    all_fasta = os.path.join(qza_dir, "all_reads.fasta")
+    input_files = sorted(glob.glob(os.path.join(input_dir, "*.fastq")) +
+                         glob.glob(os.path.join(input_dir, "*.fq")))
+
+    # Convert FASTQ -> FASTA with quality filtering, relabelling by sample
+    for fq in input_files:
+        basename = os.path.splitext(os.path.basename(fq))[0]
+        sample_label = basename.replace("_merged", "")
+        tmp_fasta = fq + ".fasta"
+        run_cmd([
+            f"vsearch --fastq_filter {fq}"
+            f" --fastq_maxee 1.0"
+            f" --fastaout {tmp_fasta}"
+            f" --relabel {sample_label}."
+            f" --fasta_width 0"
+        ])
+
+    # Cat all per-sample FASTAs
+    tmp_fastas = " ".join(f + ".fasta" for f in input_files)
+    run_cmd([f"cat {tmp_fastas} > {all_fasta}"])
+
+    # --- 2c. Dereplicate ---
+    derep_fasta = os.path.join(qza_dir, "derep.fasta")
+    run_cmd([
+        f"vsearch --derep_fulllength {all_fasta}"
+        f" --output {derep_fasta}"
+        f" --sizeout --minuniquesize 2"
+        f" --fasta_width 0"
+    ])
+
+    # --- 2d. Denoise (unoise3 algorithm – equivalent to DADA2 denoising) ---
+    denoised_fasta = os.path.join(qza_dir, "denoised.fasta")
+    run_cmd([
+        f"vsearch --cluster_unoise {derep_fasta}"
+        f" --centroids {denoised_fasta}"
+        f" --sizein --sizeout"
+        f" --minsize 2"
+    ])
+
+    # --- 2e. Chimera removal (de novo) ---
+    nonchim_fasta = os.path.join(qza_dir, "nonchim.fasta")
+    run_cmd([
+        f"vsearch --uchime3_denovo {denoised_fasta}"
+        f" --nonchimeras {nonchim_fasta}"
+        f" --sizein --sizeout"
+        f" --fasta_width 0"
+    ])
+
+    # --- 2f. Cluster at 99% identity ---
+    rep_seqs = os.path.join(qza_dir, "rep-seqs-dn-99.fasta")
+    run_cmd([
+        f"vsearch --cluster_size {nonchim_fasta}"
+        f" --id 0.99"
+        f" --centroids {rep_seqs}"
+        f" --sizein --sizeout"
+        f" --fasta_width 0"
+    ])
+
+    # --- 2g. Build OTU table by mapping all reads back to centroids ---
+    otu_map = os.path.join(qza_dir, "otu_map.txt")
+    run_cmd([
+        f"vsearch --usearch_global {all_fasta}"
+        f" --db {rep_seqs}"
+        f" --id 0.99"
+        f" --otutabout {otu_map}"
+        f" --threads {threads}"
+    ])
+
+    return rep_seqs, otu_map
 
 
-def export_otu(reads_data: ReadsData):
-    output_file = os.path.join(reads_data.dir_path, "exports", "otu.tsv")
-    # export
-    command = [
-        "qiime", "tools", "export",
-        "--input-path", os.path.join(reads_data.dir_path, "qza", "feature-frequency-filtered-table.qza"),
-        "--output-path", os.path.join(reads_data.dir_path, "exports")
-    ]
-    run_cmd(command)
+# ---------------------------------------------------------------------------
+# Step 3 – Taxonomy classification (replaces qiime feature-classifier)
+# ---------------------------------------------------------------------------
 
-    # convert
-    command = [
-        "biom", "convert",
-        "-i", os.path.join(reads_data.dir_path, "exports", "feature-table.biom"),
-        "-o", output_file,
-        "--to-tsv"
-    ]
-    run_cmd(command)
+def assign_taxonomy(reads_data: ReadsData, data_type, classifier_path: str, threads: int = 12):
+    """Run vsearch --sintax for taxonomy assignment."""
+    ref_db = _reference_db_path(classifier_path)
+    qza_dir = os.path.join(reads_data.dir_path, "qza")
+    rep_seqs = os.path.join(qza_dir, "rep-seqs-dn-99.fasta")
+    tax_out = os.path.join(qza_dir, "taxonomy_raw.tsv")
 
-
-def export_taxonomy(reads_data: ReadsData, data_type, classifier_file_path):
-    output_file = os.path.join(reads_data.dir_path, "exports", "tax.tsv")
-    # export
-    if data_type == '16S':
-        command = [
-            "qiime", "tools", "export",
-            "--input-path", os.path.join(reads_data.dir_path, "qza", "gg-13-8-99-nb-classified.qza"),
-            "--output-path", output_file
-        ]
-        run_cmd(command)
-    if data_type == '18S':
-        command = [
-            "qiime", "tools", "export",
-            "--input-path", os.path.join(reads_data.dir_path, "qza", "silva-132-99-nb-classifier.qza"),
-            "--output-path", output_file
-        ]
-        run_cmd(command)
+    run_cmd([
+        f"vsearch --sintax {rep_seqs}"
+        f" --db {ref_db}"
+        f" --tabbedout {tax_out}"
+        f" --sintax_cutoff 0.8"
+        f" --threads {threads}"
+    ])
+    return tax_out
 
 
-def export_phylogeny(reads_data: ReadsData):
-    # sequence alignment using mafft
-    input_file_path = os.path.join(reads_data.dir_path, 'qza', 'rep-seqs-dn-99.qza')
-    output_file_path = os.path.join(reads_data.dir_path, 'qza', 'aligned-rep-seqs.qza')
-    command = ["qiime", "alignment", "mafft", "--i-sequences", input_file_path, "--o-alignment", output_file_path]
-    run_cmd(command)
+# ---------------------------------------------------------------------------
+# Step 4 – Filter taxonomy (replaces qiime taxa filter + feature-table filter)
+# ---------------------------------------------------------------------------
 
-    # Construct a phylogeny using fastree:
-    input_file_path = output_file_path
-    output_file_path = os.path.join(reads_data.dir_path, 'exports', 'fasttree-tree.qza')
+def _load_otu_table(otu_map_path: str) -> pd.DataFrame:
+    """Load the vsearch OTU table (TSV with '#OTU ID' as first col).
 
-    command = ["qiime", "phylogeny", "fasttree", "--i-alignment", input_file_path, "--o-tree", output_file_path,
-               "--verbose"]
-    run_cmd(command)
+    pandas comment='#' would silently skip the header row and promote the
+    first data row to column names, so we read without comment handling and
+    strip the leading '#' from the first column name manually.
+    """
+    df = pd.read_csv(otu_map_path, sep='\t')
+    df.rename(columns={df.columns[0]: df.columns[0].lstrip('#').strip()}, inplace=True)
+    return df
 
-    # Root the phylogeny:
-    input_file_path = output_file_path
-    output_file_path = os.path.join(reads_data.dir_path, 'exports', "fasttree-tree-rooted.qza")
+def _load_taxonomy(tax_raw_path: str) -> pd.DataFrame:
+    """Parse the vsearch --sintax tabbedout into a DF with columns
+    ['Feature ID', 'Taxon', 'Confidence'].
 
-    command = ["qiime", "phylogeny", "midpoint-root", "--i-tree", input_file_path, "--o-rooted-tree", output_file_path]
-    run_cmd(command)
+    sintax tabbedout columns:
+      0: query ID (may have ;size=N)
+      1: full taxonomy with per-rank scores, e.g. k:Bacteria(0.89),p:...
+      2: strand
+      3: taxonomy above cutoff (no scores), e.g. k:Bacteria,p:Bacteroidetes
+    Confidence is the score of the deepest rank that passed the sintax_cutoff,
+    obtained by looking up the last rank of col3 in the scored col1 string.
+    """
+    import re
+    rows = []
+    with open(tax_raw_path, 'r') as fh:
+        for line in fh:
+            parts = line.strip().split('\t')
+            feat_id = parts[0].split(';')[0]
+            full_taxon = parts[1] if len(parts) > 1 else ""
+            # col 3 is the taxonomy above sintax_cutoff (clean, no scores)
+            taxon = parts[3] if len(parts) >= 4 and parts[3] else full_taxon
+            # Build a score lookup from col1: {rank_label: score}
+            score_map = {}
+            for m in re.finditer(r'([a-z]:[^(,]+)\(([0-9.]+)\)', full_taxon):
+                score_map[m.group(1).strip()] = m.group(2)
+            # Confidence = score of the deepest rank in the accepted taxonomy (col3)
+            accepted_ranks = [r.strip() for r in taxon.split(',') if r.strip()]
+            confidence = score_map.get(accepted_ranks[-1], "") if accepted_ranks else ""
+            rows.append({"Feature ID": feat_id, "Taxon": taxon, "Confidence": confidence})
+    return pd.DataFrame(rows)
+
+def clean_taxonomy(reads_data: ReadsData, otu_map: str, tax_raw: str, min_samples: int = 3, min_frequency: int = 10):
+    """Filter OTUs: remove mitochondria/chloroplast, apply prevalence/abundance filters."""
+    exports_dir = os.path.join(reads_data.dir_path, "export")
+    os.makedirs(exports_dir, exist_ok=True)
+
+    otu_df = _load_otu_table(otu_map)
+    tax_df = _load_taxonomy(tax_raw)
+
+    # Identify OTU ID column
+    id_col = otu_df.columns[0]  # '#OTU ID' or 'OTU ID'
+
+    # Remove mitochondria / chloroplast by taxonomic annotation
+    exclude_ids = set()
+    for _, row in tax_df.iterrows():
+        taxon_str = str(row["Taxon"]).lower()
+        if "mitochondria" in taxon_str or "chloroplast" in taxon_str:
+            exclude_ids.add(row["Feature ID"])
+    otu_df = otu_df[~otu_df[id_col].isin(exclude_ids)]
+
+    # Filter by min prevalence (present in >= min_samples samples).
+    # Cap min_samples to the number of samples in this dataset so that
+    # single-sample (or few-sample) runs are not filtered to zero OTUs.
+    sample_cols = [c for c in otu_df.columns if c != id_col]
+    effective_min_samples = min(min_samples, len(sample_cols))
+    prevalence = (otu_df[sample_cols] > 0).sum(axis=1)
+    otu_df = otu_df[prevalence >= effective_min_samples]
+
+    # Filter by min total frequency
+    total_freq = otu_df[sample_cols].sum(axis=1)
+    otu_df = otu_df[total_freq >= min_frequency]
+
+    return otu_df, tax_df
 
 
-def export_tree(reads_data: ReadsData):
-    # convert the rooted tree to newick format
-    input_file_path = os.path.join(reads_data.dir_path, 'exports', 'fasttree-tree-rooted.qza')
-    output_file_path = os.path.join(reads_data.dir_path, 'exports', 'tree.nwk')
-    tree = q2.Artifact.load(input_file_path)
-    tntree = tree.view(TreeNode)
-    tntree.prune()
-    tntree.write(output_file_path)
+# ---------------------------------------------------------------------------
+# Step 5 – Export OTU table
+# ---------------------------------------------------------------------------
 
+def export_otu(reads_data: ReadsData, otu_df: pd.DataFrame):
+    exports_dir = os.path.join(reads_data.dir_path, "export")
+    os.makedirs(exports_dir, exist_ok=True)
+    otu_tsv = os.path.join(exports_dir, "otu.tsv")
+    otu_df.to_csv(otu_tsv, sep='\t', index=False)
+    return otu_tsv
+
+
+# ---------------------------------------------------------------------------
+# Step 6 – Export taxonomy table
+# ---------------------------------------------------------------------------
+
+def export_taxonomy(reads_data: ReadsData, tax_df: pd.DataFrame, otu_df: pd.DataFrame):
+    exports_dir = os.path.join(reads_data.dir_path, "export")
+    os.makedirs(exports_dir, exist_ok=True)
+    id_col = otu_df.columns[0]
+    kept_ids = set(otu_df[id_col].tolist())
+    tax_filtered = tax_df[tax_df["Feature ID"].isin(kept_ids)]
+    tax_tsv = os.path.join(exports_dir, "taxonomy.tsv")
+    tax_filtered.to_csv(tax_tsv, sep='\t', index=False)
+    return tax_tsv
+
+
+# ---------------------------------------------------------------------------
+# Step 7 – Phylogeny: mafft + fasttree  (replaces qiime alignment mafft,
+#           qiime phylogeny fasttree, qiime phylogeny midpoint-root)
+# ---------------------------------------------------------------------------
+
+def export_phylogeny(reads_data: ReadsData, otu_df: pd.DataFrame, threads: int = 12):
+    """Align rep-seqs with mafft, build tree with FastTree, midpoint-root with BioPython."""
+    qza_dir = os.path.join(reads_data.dir_path, "qza")
+    exports_dir = os.path.join(reads_data.dir_path, "export")
+    os.makedirs(exports_dir, exist_ok=True)
+
+    rep_seqs_full = os.path.join(qza_dir, "rep-seqs-dn-99.fasta")
+    id_col = otu_df.columns[0]
+    kept_ids = set(otu_df[id_col].tolist())
+
+    # Filter rep-seqs to only include OTUs that survived filtering.
+    # Strip ;size=... annotations from headers: semicolons are Newick tree
+    # terminators, so leaving them in causes BioPython to misparse the tree.
+    rep_seqs_filtered = os.path.join(qza_dir, "rep-seqs-filtered.fasta")
+    with open(rep_seqs_full, 'r') as fin, open(rep_seqs_filtered, 'w') as fout:
+        write = False
+        seq_id = None
+        for line in fin:
+            if line.startswith('>'):
+                seq_id = line[1:].strip().split(';')[0]
+                write = seq_id in kept_ids
+                if write:
+                    fout.write(f'>{seq_id}\n')
+            elif write:
+                fout.write(line)
+
+    # mafft alignment
+    aligned = os.path.join(qza_dir, "aligned-rep-seqs.fasta")
+    run_cmd([f"mafft --thread {threads} --auto {rep_seqs_filtered} > {aligned}"])
+
+    # FastTree
+    unrooted_nwk = os.path.join(exports_dir, "fasttree-tree.nwk")
+    run_cmd([f"FastTree -gtr -nt {aligned} > {unrooted_nwk}"])
+
+    # Midpoint-root with BioPython
+    from Bio import Phylo as BioPhylo
+    tree = BioPhylo.read(unrooted_nwk, "newick")
+    tree.root_at_midpoint()
+    rooted_nwk = os.path.join(exports_dir, "tree.nwk")
+    BioPhylo.write(tree, rooted_nwk, "newick")
+
+    return rooted_nwk
+
+
+# ---------------------------------------------------------------------------
+# Step 8 – Convert TSV exports to CSV
+# ---------------------------------------------------------------------------
 
 def convert_to_csv(reads_data: ReadsData):
-    # convert otu.tsv to otu.csv and taxonomy.tsv to taxonomy.csv
-    otu_tsv = os.path.join(reads_data.dir_path, 'exports', 'otu.tsv')
-    otu_csv = os.path.splitext(otu_tsv)[0] + '.csv'
-    with open(otu_tsv, 'r', newline='') as tsv_in_file, open(otu_csv, 'w', newline='') as csv_out_file:
-        csv_writer = csv.writer(csv_out_file)
-        tsv_reader = csv.reader(tsv_in_file, delimiter='\t')
-        # skipping the first line-not relevant
-        next(tsv_reader)
-        for row in tsv_reader:
-            csv_writer.writerow(row)
+    exports_dir = os.path.join(reads_data.dir_path, "export")
 
-    tax_tsv = os.path.join(reads_data.dir_path, 'exports', 'tax.tsv', 'taxonomy.tsv')
-    tax_csv = os.path.splitext(tax_tsv)[0] + '.csv'
-    with open(tax_tsv, 'r', newline='') as tsv_in_file, open(tax_csv, 'w', newline='') as csv_out_file:
-        csv_writer = csv.writer(csv_out_file)
-        tsv_reader = csv.reader(tsv_in_file, delimiter='\t')
-        for row in tsv_reader:
-            csv_writer.writerow(row)
-
-
-def export_otu_padding_for_tree(reads_data: ReadsData):
-    tree_file = os.path.join(reads_data.dir_path, 'exports', 'tree.nwk')
-    otu_path = os.path.join(reads_data.dir_path, 'exports', 'otu.csv')
-    otu_padding_path = os.path.join(reads_data.dir_path, 'exports', 'otu_padding.csv')
-    otu = pd.read_csv(otu_path)
-    #getting the first column of the otu.csv- the ASV list
-    asv_list = otu['#OTU ID'].tolist()
-    tree = Phylo.read(tree_file, "newick")
-
-    append_nodes_names(tree.root)
-
-    # getting all the asv that are in the otu but not in the tree
-    not_in_tree = [i for i in asv_list if i not in nodes_names]
-    if not not_in_tree:
-        print("All the ASVs in the OTU are in the tree.nwk")
-    else:
-        print("Some ASVs in the OTU are not in the tree.nwk\n The following ASVs are not in the tree:\n ", not_in_tree)
-
-    # getting all the nodes that are in the tree but not in the ASV
-    in_tree_not_asv = [i for i in nodes_names if i not in asv_list]
-    print(f"There is {len(in_tree_not_asv)} ASVs that in tree.nwk but not in otu.csv.\n Starting creating otu_padding.csv.")
-
-    # making a copy of the otu.csv and adding the ASVs that are in the tree but not in the otu with 0 values
-    with open(otu_path, 'r', newline='') as otu_original, open(otu_padding_path, 'w', newline='') as otu_pad:
-        reader = csv.reader(otu_original)
-        writer = csv.writer(otu_pad)
+    otu_tsv = os.path.join(exports_dir, "otu.tsv")
+    otu_csv = os.path.join(exports_dir, "otu.csv")
+    with open(otu_tsv, 'r', newline='') as tsv, open(otu_csv, 'w', newline='') as csv_out:
+        writer = csv.writer(csv_out)
+        reader = csv.reader(tsv, delimiter='\t')
         for row in reader:
             writer.writerow(row)
 
-    with open(otu_padding_path, 'a', newline='') as otu_pad:
-        writer = csv.writer(otu_pad)
+    tax_tsv = os.path.join(exports_dir, "taxonomy.tsv")
+    tax_csv = os.path.join(exports_dir, "taxonomy.csv")
+    with open(tax_tsv, 'r', newline='') as tsv, open(tax_csv, 'w', newline='') as csv_out:
+        writer = csv.writer(csv_out)
+        reader = csv.reader(tsv, delimiter='\t')
+        for row in reader:
+            writer.writerow(row)
+
+
+# ---------------------------------------------------------------------------
+# Step 9 – Pad OTU table for tree tips
+# ---------------------------------------------------------------------------
+
+def export_otu_padding_for_tree(reads_data: ReadsData):
+    from Bio import Phylo as BioPhylo
+
+    tree_file = os.path.join(reads_data.dir_path, 'export', 'tree.nwk')
+    otu_path = os.path.join(reads_data.dir_path, 'export', 'otu.csv')
+    otu_padding_path = os.path.join(reads_data.dir_path, 'export', 'otu_padding.csv')
+    otu = pd.read_csv(otu_path)
+    id_col = otu.columns[0]
+    asv_list = otu[id_col].tolist()
+    tree = BioPhylo.read(tree_file, "newick")
+
+    tree_tips = []
+    _collect_terminal_names(tree.root, tree_tips)
+
+    in_tree_not_asv = [i for i in tree_tips if i not in asv_list]
+    print(f"Adding {len(in_tree_not_asv)} ASVs from tree to CSV...")
+
+    with open(otu_path, 'r', newline='') as orig, open(otu_padding_path, 'w', newline='') as pad:
+        reader = csv.reader(orig)
+        writer = csv.writer(pad)
+        for row in reader:
+            writer.writerow(row)
+
+    with open(otu_padding_path, 'a', newline='') as pad:
+        writer = csv.writer(pad)
         for i in in_tree_not_asv:
             new_row = [i] + [0] * len(otu.columns[1:])
             writer.writerow(new_row)
 
-    print("otu_padding.csv created successfully.")
 
-
-def append_nodes_names(clade):
-    # Function to recursively append names of terminal nodes to the list from the tree.nwk
+def _collect_terminal_names(clade, result: list):
     if clade.is_terminal():
-        nodes_names.append(clade.name)
+        if clade.name:
+            result.append(clade.name)
     else:
         for sub_clade in clade.clades:
-            append_nodes_names(sub_clade)
+            _collect_terminal_names(sub_clade, result)
 
 
-def export(output_dir: str, data_type, trim, trunc, classifier_file_path: str, threads: int = 12):
-    print("\n")
-    print(datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S'))
+# ---------------------------------------------------------------------------
+# Main entry point  (signature unchanged for CLI compatibility)
+# ---------------------------------------------------------------------------
+
+def export(output_dir: str, data_type, trim, trunc, classifier_file_path: str, threads: int = 12, force_single_end: bool = False):
+    threads = int(threads)
+    print(f"\n{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
     print(f"### Exporting {data_type} ###")
-    print("Starting OTU & TAXONOMY files extraction")
 
-    check_conda_qiime2()
     reads_data: ReadsData = pickle.load(open(os.path.join(output_dir, "reads_data.pkl"), "rb"))
-    # trim_trunc_check(reads_data, trim, trunc)
-    classifier_exists(classifier_file_path)
+    _reference_db_path(classifier_file_path)
 
-    paired = reads_data.rev and reads_data.fwd
-    output_path = os.path.join(reads_data.dir_path, "qza", f"demux-{'paired' if paired else 'single'}-end.qza")
+    # NEW: Override paired-end detection if user passes --export-as-single
+    if force_single_end and reads_data.rev:
+        reads_data = ReadsData(reads_data.dir_path, fwd=True, rev=False)
+        print("Forcing single-end processing (--export-as-single flag set)")
 
-    print("\n")
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Start dada2 (1/8)")
-    qiime_dada2(reads_data, output_path, left=trim, right=trunc, threads=threads)
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Finish dada2 (1/8)")
+    os.makedirs(os.path.join(reads_data.dir_path, "export"), exist_ok=True)
 
-    print("\n")
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Start clustering features (2/8)")
-    cluster_features(reads_data)
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Finish clustering features (2/8)")
+    print("Trimming reads with cutadapt...")
+    trimmed_dir = trim_reads(reads_data, left=trim, right=trunc, threads=threads)
 
-    print("\n")
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Start assigning taxonomy (3/8)")
-    assign_taxonomy(reads_data, data_type, classifier_file_path)
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Finish assigning taxonomy (3/8)")
+    print("Dereplicating, denoising & clustering (vsearch)...")
+    rep_seqs, otu_map = dereplicate_and_denoise(reads_data, trimmed_dir, threads=threads)
 
-    run_cmd(["mkdir", os.path.join(reads_data.dir_path, "exports")])
+    print("Assigning taxonomy (vsearch --sintax)...")
+    tax_raw = assign_taxonomy(reads_data, data_type, classifier_file_path, threads=threads)
 
-    print("\n")
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Start cleaning taxonomy (4/8)")
-    clean_taxonomy1(reads_data, data_type)
-    clean_taxonomy2(reads_data)
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Finish cleaning taxonomy (4/8)")
+    print("Filtering taxonomy & OTU table...")
+    otu_df, tax_df = clean_taxonomy(reads_data, otu_map, tax_raw)
 
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Start exporting OTU (5/8)")
-    export_otu(reads_data)
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Finish exporting OTU (5/8)")
+    print("Exporting OTU table...")
+    export_otu(reads_data, otu_df)
 
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Start exporting taxonomy (6/8)")
-    export_taxonomy(reads_data, data_type, classifier_file_path)
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Finish exporting taxonomy (6/8)")
+    print("Exporting taxonomy...")
+    export_taxonomy(reads_data, tax_df, otu_df)
 
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Start exporting phylogeny (7/8)")
-    export_phylogeny(reads_data)
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Finish exporting phylogeny (7/8)")
+    print("Building phylogeny (mafft + FastTree)...")
+    export_phylogeny(reads_data, otu_df, threads=threads)
 
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Start exporting tree (7/8)")
-    export_tree(reads_data)
+    print("Converting to CSV...")
     convert_to_csv(reads_data)
+
+    print("Padding OTU table for tree...")
     export_otu_padding_for_tree(reads_data)
-    print(f"{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')} -- Finish exporting tree (7/8)")
+
+    print("Export finished.")
